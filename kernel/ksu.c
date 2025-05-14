@@ -24,6 +24,7 @@
 
 // kernel compat
 #include "kernel_compat.h"
+#include "kernel_helpers.h"
 #include "include/util.h"
 
 #include "policy/app_profile.h"
