@@ -381,65 +381,58 @@ static const struct dentry_operations ksu_file_wrapper_d_ops = {
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0)
 #define ksu_anon_inode_create_getfile_compat anon_inode_getfile_secure
 #else
-// There is no anon_inode_create_getfile before 5.16, but it's not difficult to implement it.
-// https://cs.android.com/android/kernel/superproject/+/common-android12-5.10:common/fs/anon_inodes.c;l=58-125;drc=0d34ce8aa78e38affbb501690bcabec4df88620e
-
-// Borrow kernel's anon_inode_mnt, so that we don't need to mount one by ourselves.
-static struct vfsmount *anon_inode_mnt __read_mostly;
-
-static struct inode *
-ksu_anon_inode_make_secure_inode(const char *name, const struct inode *context_inode)
+static struct file *ksu_anon_inode_create_getfile_compat(const char *name,
+				       const struct file_operations *fops,
+				       void *priv, int flags,
+				       const struct inode *context_inode)
 {
-	struct inode *inode;
-	const struct qstr qname = QSTR_INIT(name, strlen(name));
-	int error;
+	struct file *file = anon_inode_getfile(name, fops, priv, flags);
+	if (IS_ERR(file)) 
+		return file;
 
-	if (unlikely(!anon_inode_mnt)) {
-		return ERR_PTR(-ENODEV);
+	// from: https://github.com/tiann/KernelSU/commit/7819d6f45
+	struct dentry *old_dentry = file->f_path.dentry;
+	struct inode *old_inode = file_inode(file);
+	if (!old_inode) {
+		fput(file);
+		return ERR_PTR(-EINVAL);
 	}
 
-	inode = alloc_anon_inode(anon_inode_mnt->mnt_sb);
-	if (IS_ERR(inode))
-		return inode;
-	inode->i_flags &= ~S_PRIVATE;
-	error = security_inode_init_security_anon(inode, &qname, context_inode);
-	if (error) {
+	struct inode *inode = new_inode(old_inode->i_sb);
+	if (!inode) {
+		fput(file);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	// see __d_obtain_alias' d_alloc_anon
+	// extern struct dentry *__d_alloc(struct super_block *, const struct qstr *);
+	// struct dentry *dentry = __d_alloc(inode->i_sb, nullptr);
+
+	struct qstr qname = { 0 }; qname.name = ""; // missing QSTR_INIT workaround
+	extern struct dentry *d_alloc_pseudo(struct super_block *, const struct qstr *);
+	struct dentry *dentry = d_alloc_pseudo(inode->i_sb, &qname);
+	if (!dentry) {
 		iput(inode);
-		return ERR_PTR(error);
-	}
-	return inode;
-}
-
-static struct file *ksu_anon_inode_create_getfile_compat(
-	const char *name, const struct file_operations *fops, void *priv, int flags,
-	const struct inode *context_inode)
-{
-	struct inode *inode;
-	struct file *file;
-
-	if (fops->owner && !try_module_get(fops->owner))
-		return ERR_PTR(-ENOENT);
-
-	inode = ksu_anon_inode_make_secure_inode(name, context_inode);
-	if (IS_ERR(inode)) {
-		file = ERR_CAST(inode);
-		goto err;
+		fput(file);
+		return ERR_PTR(-ENOMEM);
 	}
 
-	file = alloc_file_pseudo(inode, anon_inode_mnt, name, flags & (O_ACCMODE | O_NONBLOCK), fops);
-	if (IS_ERR(file))
-		goto err_iput;
+	/**
+	 * anon_inode_getfile() reuses anon_inode_inode (with S_PRIVATE)
+	 * we create this private inode + pseudo dentry with cleared S_PRIVATE
+	 * so other mutations stay isolated to this inode.
+	 * see: anon_inode_make_secure_inode, anon_inode_mkinode
+	 */
+	inode->i_ino = get_next_ino();
+	inode->i_flags = inode->i_flags & ~S_PRIVATE; // ^^
 
+	d_instantiate(dentry, inode);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 9, 0)
+	file->f_inode = inode;
+#endif
+	file->f_path.dentry = dentry;
 	file->f_mapping = inode->i_mapping;
-
-	file->private_data = priv;
-
-	return file;
-
-err_iput:
-	iput(inode);
-err:
-	module_put(fops->owner);
+	dput(old_dentry);
 	return file;
 }
 #endif
@@ -535,21 +528,4 @@ done:
 	return ret;
 }
 
-void __init ksu_file_wrapper_init(void)
-{
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
-	static const struct file_operations tmp = { .owner = THIS_MODULE };
-	struct file *dummy = anon_inode_getfile("dummy", &tmp, NULL, 0);
-	if (IS_ERR(dummy)) {
-		pr_err(
-			"file_wrapper: initialize anon_inode_mnt failed, can't get file: %ld\n",
-			PTR_ERR(dummy));
-		return;
-	}
-	anon_inode_mnt = dummy->f_path.mnt;
-	if (unlikely(!anon_inode_mnt)) {
-		pr_err("file_wrapper: initialize anon_inode_mnt failed, got NULL\n");
-	}
-	fput(dummy);
-#endif
-}
+void __init ksu_file_wrapper_init(void) { }
