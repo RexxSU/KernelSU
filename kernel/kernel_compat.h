@@ -584,6 +584,7 @@ __weak void groups_sort(struct group_info *group_info) { } // no-op
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(3, 17, 0)
 #define ktime_get_ns() ({ ktime_to_ns(ktime_get()); })
+#define ktime_get_real_ns() ({ ktime_to_ns(ktime_get_real()); })
 #endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(3, 5, 0)
