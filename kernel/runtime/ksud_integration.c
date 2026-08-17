@@ -496,7 +496,13 @@ void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_pt
 #endif
 
 static bool safe_mode_flag = false;
+static bool fastbootd_flag = false;
 #define VOLUME_PRESS_THRESHOLD_COUNT 3
+bool ksu_is_fastbootd_requested(void)
+{
+	return !ksu_boot_completed && fastbootd_flag;
+}
+
 bool ksu_is_safe_mode()
 {
 	// don't need to check again, userspace may call multiple times
@@ -545,6 +551,11 @@ static void vol_detector_event(struct input_handle *handle, unsigned int type, u
 	 * since unregging is done anyway on ksu_is_safe_mode() or on_post_fs_data() we just dont bother.
 	 *
 	 */
+	if (vol_up_cnt >= VOLUME_PRESS_THRESHOLD_COUNT) {
+		pr_info("volume up pressed max times, fastbootd rescue requested!\n");
+		fastbootd_flag = true;
+	}
+
 	if (vol_up_cnt >= VOLUME_PRESS_THRESHOLD_COUNT || vol_down_cnt >= VOLUME_PRESS_THRESHOLD_COUNT) {
 		pr_info("volume keys pressed max times, safe mode detected!\n");
 		safe_mode_flag = true;
