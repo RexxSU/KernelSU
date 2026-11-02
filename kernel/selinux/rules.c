@@ -38,12 +38,94 @@ static struct policydb *get_policydb(void)
 {
 	return &selinux_state.ss->policydb;
 }
+static u32 get_latest_granting_inc(void)
+{
+	selinux_state.ss->latest_granting++;
+	return selinux_state.ss->latest_granting;
+}
+static int ksu_security_load_policy(void *data, size_t len)
+{
+	return security_load_policy(&selinux_state, data, len);
+}
 #else /* ! KSU_COMPAT_USE_SELINUX_STATE */
 static struct policydb *get_policydb(void)
 {
 	return &policydb;
 }
+static u32 get_latest_granting_inc(void)
+{
+	extern u32 latest_granting __weak;
+	if (!&latest_granting)
+		return 0;	
+	latest_granting++;
+	return latest_granting;
+}
+static int ksu_security_load_policy(void *data, size_t len)
+{
+	return security_load_policy(data, len);
+}
 #endif /* ! KSU_COMPAT_USE_SELINUX_STATE */
+
+// override if kallsyms_all
+#if !defined(KSU_COMPAT_USE_SELINUX_STATE) && defined(CONFIG_KALLSYMS_ALL)
+static noinline u32 ksym_get_latest_granting_inc(void)
+{
+	static bool initialized = false;
+	static u32 *granting = nullptr;
+	if (!initialized) {
+		granting = (u32 *)kallsyms_lookup_name("latest_granting");
+		initialized = true;
+	}
+
+	if (!granting)
+		return 0;
+
+	(*granting)++;
+	return *granting;
+}
+#define get_latest_granting_inc ksym_get_latest_granting_inc
+#endif
+
+// serialize_policydb
+static void *__serialize_policydb(struct policydb *db, size_t *len)
+{
+	size_t capacity, prev_len = 0;
+
+	// Some device policy db seems not marking type itself in type_attr_map_array
+	// policydb_read() adds each type to its own attribute map, so db->len may be smaller
+	// preserve one ebitmap entry for this condition to avoid trigger -EINVAL
+	capacity = *len + (size_t)db->p_types.nprim * (sizeof(u32) + sizeof(u64));
+
+	for (;;) {
+		void *data = kvmalloc(capacity, GFP_KERNEL);
+		struct policy_file fp = { .data = data, .len = capacity };
+		size_t written;
+		int ret;
+
+		if (!data) {
+			pr_err("alloc policy buffer len %zu\n", capacity);
+			return ERR_PTR(-ENOMEM);
+		}
+
+		ret = policydb_write(db, &fp);
+		written = capacity - fp.len;
+		if (!ret) {
+			*len = written;
+			return data;
+		}
+		kvfree(data);
+
+		// put_entry() returns -EINVAL on a short buffer. Stop if a larger buffer made no progress
+		if (ret != -EINVAL || written <= prev_len || capacity > SIZE_MAX / 2) {
+			pr_err("sepolicy: policydb_write: %d\n", ret);
+			return ERR_PTR(ret);
+		}
+		prev_len = written;
+		capacity *= 2;
+	}
+}
+
+DEFINE_SCOPE_EXIT(policydb_destroy, struct policydb *);
 
 #endif // < 5.10
 
@@ -227,7 +309,7 @@ out_unlock:
 	pause_machine(apply_kernelsu_rules_fn, (void *)db);
 
 	smp_mb();
-	reset_avc_cache(0);
+	reset_avc_cache(get_latest_granting_inc());
 #endif
 }
 
@@ -665,7 +747,6 @@ out:
 	*(int *)(ctx->ctx_success_cmd_count) = success_cmd_count;
 	return ret;
 }
-
 int handle_sepolicy(void __user *user_data, u64 data_len)
 {
 	u8 *payload;
@@ -758,7 +839,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 		return ret;
 
 	smp_mb();
-	reset_avc_cache(0);
+	reset_avc_cache(get_latest_granting_inc());
 	return success_cmd_count;
 }
 #endif
